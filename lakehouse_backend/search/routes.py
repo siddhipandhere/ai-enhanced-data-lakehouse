@@ -11,6 +11,9 @@ from medallion.gold import (COMBINED_TABLE_SENTINEL, combined_text_column, resol
                            vector_index_key)
 from pipeline import registry
 from sql import query_engine
+from utils.logger import get_logger
+
+logger = get_logger("search")
 
 router = APIRouter(prefix="/search", tags=["search"])
 
@@ -39,6 +42,44 @@ def list_searchable_tables(current_user: User = Depends(get_current_user)):
         })
 
     return {"tables": tables}
+
+
+class SearchAllRequest(BaseModel):
+    query: str
+    top_k: int = 5  # per dataset
+
+
+@router.post("/all")
+def search_all(req: SearchAllRequest, current_user: User = Depends(get_current_user)):
+    """Searches every text index of this user at once; results are grouped by
+    dataset, best-matching dataset first. (Picture collections use a different
+    embedding model, so they are searched on their own.)"""
+    if not req.query.strip():
+        raise HTTPException(status_code=422, detail="Search text is empty")
+    top_k = max(1, min(req.top_k, 20))
+
+    groups = []
+    for e in registry.list_datasets(uploaded_by=current_user.username):
+        if e.get("vector_status") != "ready" or e.get("search_kind") == "image":
+            continue
+        try:
+            found = query_engine.semantic_query(resolve_dataset(e["table_name"], current_user.username),
+                                                req.query, top_k=top_k, table_name=e["table_name"])
+        except Exception as ex:  # one broken index must not sink the whole search
+            logger.warning(f"search_all skipped '{e['table_name']}': {ex}")
+            continue
+        if found.empty:
+            continue
+        groups.append({
+            "table_name": e["table_name"],
+            "original_name": e.get("original_name"),
+            "best_score": float(found["similarity_score"].max()),
+            "columns": list(found.columns),
+            "rows": query_engine.to_json_safe_records(found),
+        })
+    groups.sort(key=lambda g: g["best_score"], reverse=True)
+    registry.record_query(current_user.username)
+    return {"groups": groups}
 
 
 @router.post("/query")

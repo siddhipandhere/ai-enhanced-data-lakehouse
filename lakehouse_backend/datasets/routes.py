@@ -1,6 +1,7 @@
 """Dataset listing + preview endpoints, backed by pipeline.registry."""
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from pydantic import BaseModel
 
 from auth.dependencies import get_current_user
 from auth.models import User
@@ -12,6 +13,9 @@ from medallion.gold import (
     resolve_dataset,
 )
 from pipeline import registry
+from pipeline.combine import combine_datasets
+from pipeline.orchestration import mark_running_stages_failed, retry_dataset
+from pipeline.profile import profile_frame
 from sql import query_engine
 
 router = APIRouter(prefix="/datasets", tags=["datasets"])
@@ -80,6 +84,35 @@ def list_datasets(current_user: User = Depends(get_current_user)):
     return {"datasets": summaries}
 
 
+class CombineRequest(BaseModel):
+    table_names: list[str]
+    how: str = "stack"          # "stack" | "inner" | "left" | "outer"
+    key: str | None = None      # join column (joins only)
+    name: str | None = None
+
+
+def _index_safely(table_name: str) -> None:
+    """Builds the search index of a freshly combined dataset in the background."""
+    try:
+        retry_dataset(table_name)
+    except Exception as e:
+        mark_running_stages_failed(table_name, str(e))
+
+
+@router.post("/combine")
+def combine(req: CombineRequest, background_tasks: BackgroundTasks,
+            current_user: User = Depends(get_current_user)):
+    """Stacks or joins the chosen datasets into a new dataset (any file types,
+    any columns). The result behaves like an upload: SQL, search, reports."""
+    try:
+        entry = combine_datasets(current_user.username, req.table_names,
+                                 req.how, req.key, req.name)
+    except (ValueError, FileNotFoundError) as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    background_tasks.add_task(_index_safely, entry["table_name"])
+    return _to_summary(entry)
+
+
 @router.get("/combine-status")
 def combine_status(current_user: User = Depends(get_current_user)):
     """Tells the frontend whether 'All datasets (combined)' is available
@@ -124,6 +157,18 @@ def preview_dataset(table_name: str, limit: int = 20, current_user: User = Depen
         "rows": query_engine.to_json_safe_records(preview),
         "total_records": len(df),
     }
+
+
+@router.get("/{table_name}/profile")
+def profile_dataset(table_name: str, current_user: User = Depends(get_current_user)):
+    """Data-quality summary: missing values, duplicates, outliers, per column."""
+    entry = registry.get_dataset(table_name)
+    if not entry or entry.get("uploaded_by") != current_user.username:
+        raise HTTPException(status_code=404, detail="Dataset not found")
+    if entry.get("gold_status") != "ready":
+        raise HTTPException(
+            status_code=409, detail=f"Dataset not ready yet (gold_status={entry.get('gold_status')})")
+    return profile_frame(resolve_dataset(table_name, current_user.username))
 
 
 @router.delete("/{table_name}")

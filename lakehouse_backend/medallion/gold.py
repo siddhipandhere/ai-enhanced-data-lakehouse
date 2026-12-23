@@ -7,6 +7,8 @@ and cached for fast repeated queries.
 """
 
 import os
+import threading
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 
@@ -167,12 +169,33 @@ def build_gold_table(silver_df: pd.DataFrame, table_name: str = "main") -> Path:
     return dest_path
 
 
+_GOLD_CACHE: "OrderedDict[str, tuple[tuple, pd.DataFrame]]" = OrderedDict()
+_GOLD_CACHE_MAX = 3  # shortcut: whole tables kept in RAM, so only a few; upgrade to column/row reads for big data
+_GOLD_LOCK = threading.Lock()
+
+
 def load_gold_table(table_name: str = "main") -> pd.DataFrame:
+    """Reads a Gold parquet, keeping the most recent few in memory so every
+    query doesn't re-read the file. Rebuilt/replaced files are detected by
+    their modified time + size."""
     path = config.GOLD_DIR / f"{table_name}.parquet"
     if not path.exists():
         raise FileNotFoundError(
             f"No Gold table named '{table_name}' at {path}")
-    return pd.read_parquet(path)
+    st = path.stat()
+    stamp = (st.st_mtime_ns, st.st_size)
+    with _GOLD_LOCK:
+        hit = _GOLD_CACHE.get(table_name)
+        if hit and hit[0] == stamp:
+            _GOLD_CACHE.move_to_end(table_name)
+            df = hit[1]
+        else:
+            df = pd.read_parquet(path)
+            _GOLD_CACHE[table_name] = (stamp, df)
+            while len(_GOLD_CACHE) > _GOLD_CACHE_MAX:
+                _GOLD_CACHE.popitem(last=False)
+    # Shallow copy: pandas' copy-on-write keeps the cached table safe from callers' edits.
+    return df.copy(deep=False)
 
 
 def run_sql_query(df: pd.DataFrame, query: str, cache_key: str | None = None) -> pd.DataFrame:

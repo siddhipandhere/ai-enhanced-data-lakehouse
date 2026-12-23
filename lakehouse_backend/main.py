@@ -73,7 +73,7 @@ app.add_middleware(
     CORSMiddleware,
     # tighten to the actual frontend origin before deployment
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,  # login uses a Bearer token header, not cookies
     allow_methods=["*"],
     allow_headers=["*"],
 )

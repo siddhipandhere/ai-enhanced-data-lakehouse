@@ -54,7 +54,7 @@ def _ensure_id_column(df: pd.DataFrame) -> pd.DataFrame:
 
 
 _FILE_IDENTITY_COLUMNS = {"source_file", "original_name", "path", "source_path", "message_id",
-                          "image_format", "color_mode"}
+                          "image_format", "color_mode", "_source_dataset"}
 
 _MEANINGFUL_TEXT_LEN = 20  # below this, a string column reads as a short
 # label/code/badge, not free-form prose worth

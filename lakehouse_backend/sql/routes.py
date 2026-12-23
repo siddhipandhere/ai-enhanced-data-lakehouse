@@ -1,6 +1,6 @@
 """SQL Explorer endpoint — filter/aggregate a chosen Gold table."""
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 from auth.dependencies import get_current_user
@@ -9,6 +9,7 @@ from agents.query_planner import check_filter_query
 from medallion.gold import COMBINED_TABLE_SENTINEL, find_combinable_datasets, resolve_dataset
 from pipeline import registry
 from sql import query_engine
+from utils.media import is_bytes_column
 
 router = APIRouter(prefix="/sql", tags=["sql"])
 
@@ -68,8 +69,8 @@ def list_queryable_tables(current_user: User = Depends(get_current_user)):
     return {"tables": tables}
 
 
-@router.post("/query")
-def run_sql(req: SqlQueryRequest, current_user: User = Depends(get_current_user)):
+def _run(req: SqlQueryRequest, current_user: User):
+    """Applies the request's filter and grouping; returns the FULL result."""
     _authorized_ready_dataset(req.table_name, current_user)
     df = resolve_dataset(req.table_name, current_user.username)
 
@@ -103,6 +104,12 @@ def run_sql(req: SqlQueryRequest, current_user: User = Depends(get_current_user)
             raise HTTPException(
                 status_code=400, detail=f"Aggregation failed: {e}")
 
+    return df
+
+
+@router.post("/query")
+def run_sql(req: SqlQueryRequest, current_user: User = Depends(get_current_user)):
+    df = _run(req, current_user)
     # ponytail: 5,000 cap so a multi-year daily series fits one chart call.
     limit = max(1, min(req.limit, 5000))
     page = df.head(limit)
@@ -115,3 +122,12 @@ def run_sql(req: SqlQueryRequest, current_user: User = Depends(get_current_user)
         "row_count": len(df),
         "truncated": len(df) > limit,
     }
+
+
+@router.post("/export")
+def export_csv(req: SqlQueryRequest, current_user: User = Depends(get_current_user)):
+    """The same query as /query, but every row, as a CSV download."""
+    df = _run(req, current_user)
+    df = df[[c for c in df.columns if not is_bytes_column(df[c])]]  # image bytes aren't CSV material
+    return Response(df.to_csv(index=False), media_type="text/csv",
+                    headers={"Content-Disposition": 'attachment; filename="export.csv"'})

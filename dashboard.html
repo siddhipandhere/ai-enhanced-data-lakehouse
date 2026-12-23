@@ -537,6 +537,50 @@ code{ font-family: var(--font-mono); font-size:.9em; padding: 1px 5px; border-ra
             <!-- rows injected by JS -->
           </div>
         </div>
+
+        <div class="card panel-card" style="margin-top:16px;">
+          <h3 style="margin:0 0 4px;">Combine datasets</h3>
+          <p class="tmuted" style="margin:0 0 12px; font-size:13px;">Merge any datasets (CSV, Excel, JSON, ...) into a new one you can query, search and report on.</p>
+          <div id="combineList"></div>
+          <div class="field-row" style="margin-top:12px;">
+            <div class="field">
+              <label>How</label>
+              <select id="combineHow">
+                <option value="stack">Stack rows (append, different columns allowed)</option>
+                <option value="inner">Join: only matching rows</option>
+                <option value="left">Join: keep every row of the first dataset</option>
+                <option value="outer">Join: keep all rows from all datasets</option>
+              </select>
+            </div>
+            <div class="field" id="combineKeyField" style="display:none;">
+              <label>Join on column</label>
+              <select id="combineKey"></select>
+            </div>
+            <div class="field">
+              <label>New dataset name (optional)</label>
+              <input type="text" id="combineName" placeholder="e.g. Sales + Customers" />
+            </div>
+          </div>
+          <div class="panel-actions">
+            <button class="btn btn-dark btn-sm" id="combineBtn">Combine</button>
+          </div>
+          <div id="combineMsg"></div>
+        </div>
+
+        <div class="card panel-card" style="margin-top:16px;">
+          <h3 style="margin:0 0 4px;">Data profile</h3>
+          <p class="tmuted" style="margin:0 0 12px; font-size:13px;">Check a dataset's quality: missing values, duplicate rows, outliers, unique values.</p>
+          <div class="field-row">
+            <div class="field">
+              <label>Dataset</label>
+              <select id="profileTableSelect"><option value="">Select a dataset…</option></select>
+            </div>
+          </div>
+          <div class="panel-actions">
+            <button class="btn btn-dark btn-sm" id="profileBtn">Profile</button>
+          </div>
+          <div id="profileResultArea"></div>
+        </div>
       </section>
 
       <!-- ===================== UPLOAD ===================== -->
@@ -639,6 +683,7 @@ code{ font-family: var(--font-mono); font-size:.9em; padding: 1px 5px; border-ra
           </div>
           <div class="panel-actions">
             <button class="btn btn-dark btn-sm" id="sqlRunBtn">Run query</button>
+            <button class="btn btn-outline btn-sm" id="sqlExportBtn">Download all rows (CSV)</button>
           </div>
           <div id="sqlResultArea"></div>
         </div>
@@ -983,12 +1028,25 @@ code{ font-family: var(--font-mono); font-size:.9em; padding: 1px 5px; border-ra
     if (list.some(function(d){ return d.table_name === current; })) selectEl.value = current;
   }
 
+  // fillSelect plus one special choice (only offered when there are 2+ datasets).
+  function fillWithExtra(selectEl, list, placeholder, extraValue, extraLabel){
+    if (!selectEl) return;
+    var prev = selectEl.value;
+    fillSelect(selectEl, list, placeholder);
+    if (list.length > 1){
+      selectEl.options[0].insertAdjacentHTML('afterend', '<option value="' + extraValue + '">' + escapeHtml(extraLabel) + '</option>');
+      if (prev === extraValue) selectEl.value = prev;
+    }
+  }
+
   function populateDatasetSelects(){
     var goldReady = datasets.filter(function(d){ return d.gold_status === 'ready'; });
     var searchable = datasets.filter(function(d){ return d.vector_status === 'ready'; });
     fillSelect(document.getElementById('sqlTableSelect'), goldReady, 'Select a dataset…');
-    fillSelect(document.getElementById('reportTableSelect'), goldReady, 'Select a dataset…');
-    fillSelect(document.getElementById('searchTableSelect'), searchable, 'Select a dataset…');
+    fillWithExtra(document.getElementById('reportTableSelect'), goldReady, 'Select a dataset…', '__auto__', 'Auto: pick the best match');
+    fillWithExtra(document.getElementById('searchTableSelect'), searchable, 'Select a dataset…', '__every__', 'All datasets (grouped results)');
+    fillSelect(document.getElementById('profileTableSelect'),
+      realDatasets().filter(function(d){ return d.gold_status === 'ready'; }), 'Select a dataset…');
 
     var breakdownSelect = document.getElementById('overviewBreakdownSelect');
     if (breakdownSelect) {
@@ -1032,6 +1090,7 @@ code{ font-family: var(--font-mono); font-size:.9em; padding: 1px 5px; border-ra
     renderTable(document.getElementById('datasetsTable'), null, null);
     renderStats();
     populateDatasetSelects();
+    renderCombine();
   }
 
   function loadDatasets(){
@@ -1051,6 +1110,7 @@ code{ font-family: var(--font-mono); font-size:.9em; padding: 1px 5px; border-ra
             status: d.status,
             gold_status: d.gold_status,
             vector_status: d.vector_status,
+            columns: d.columns || [],
           };
         });
         refreshAll();
@@ -1062,6 +1122,95 @@ code{ font-family: var(--font-mono); font-size:.9em; padding: 1px 5px; border-ra
       });
   }
   loadDatasets();
+
+  /* ============================================================
+     COMBINE DATASETS — POST /datasets/combine
+  ============================================================ */
+  function checkedCombine(){
+    return Array.prototype.map.call(document.querySelectorAll('#combineList input:checked'), function(i){ return i.value; });
+  }
+
+  function renderCombine(){
+    var list = document.getElementById('combineList');
+    var keep = checkedCombine();
+    var pick = realDatasets().filter(function(d){ return d.gold_status === 'ready'; });
+    list.innerHTML = pick.length < 2
+      ? '<div class="inline-msg">Upload at least 2 ready datasets to combine them.</div>'
+      : pick.map(function(d){
+          return '<label style="display:block; padding:4px 0;"><input type="checkbox" value="' + escapeHtml(d.table_name) + '"' +
+            (keep.indexOf(d.table_name) > -1 ? ' checked' : '') + '> ' + escapeHtml(d.name) +
+            ' <span class="tmuted">(' + (d.rows || 0).toLocaleString() + ' rows)</span></label>';
+        }).join('');
+    updateCombineKey();
+  }
+
+  // Join column choices = columns that exist in EVERY ticked dataset.
+  function updateCombineKey(){
+    var isJoin = document.getElementById('combineHow').value !== 'stack';
+    document.getElementById('combineKeyField').style.display = isJoin ? '' : 'none';
+    var chosen = datasets.filter(function(d){ return checkedCombine().indexOf(d.table_name) > -1; });
+    var common = chosen.length ? chosen[0].columns.filter(function(c){
+      return chosen.every(function(d){ return d.columns.indexOf(c) > -1; });
+    }) : [];
+    var sel = document.getElementById('combineKey'), prev = sel.value;
+    sel.innerHTML = common.length
+      ? common.map(function(c){ return '<option value="' + escapeHtml(c) + '">' + escapeHtml(c) + '</option>'; }).join('')
+      : '<option value="">(no column shared by all ticked datasets)</option>';
+    if (common.indexOf(prev) > -1) sel.value = prev;
+  }
+
+  document.getElementById('combineList').addEventListener('change', updateCombineKey);
+  document.getElementById('combineHow').addEventListener('change', updateCombineKey);
+
+  document.getElementById('combineBtn').addEventListener('click', function(){
+    var msg = document.getElementById('combineMsg'), btn = this;
+    var how = document.getElementById('combineHow').value;
+    var names = checkedCombine();
+    if (names.length < 2){ msg.innerHTML = '<div class="inline-msg error">Tick at least 2 datasets.</div>'; return; }
+    btn.disabled = true;
+    msg.innerHTML = '<div class="inline-msg">Combining…</div>';
+    postJson('/datasets/combine', {
+      table_names: names, how: how,
+      key: how === 'stack' ? null : document.getElementById('combineKey').value || null,
+      name: document.getElementById('combineName').value
+    }).then(function(d){
+      msg.innerHTML = '<div class="inline-msg">Created "' + escapeHtml(d.original_name) + '" (' + (d.record_count || 0).toLocaleString() +
+        ' rows). Its search index builds in the background.</div>';
+      loadDatasets();
+    }).catch(function(err){
+      if (err === 'unauthorized') return;
+      msg.innerHTML = '<div class="inline-msg error">' + escapeHtml(typeof err === 'string' ? err : 'Could not combine.') + '</div>';
+    }).then(function(){ btn.disabled = false; });
+  });
+
+  /* ============================================================
+     DATA PROFILE — GET /datasets/{table}/profile
+  ============================================================ */
+  document.getElementById('profileBtn').addEventListener('click', function(){
+    var area = document.getElementById('profileResultArea');
+    var table = document.getElementById('profileTableSelect').value;
+    if (!table){ area.innerHTML = '<div class="inline-msg error">Pick a dataset first.</div>'; return; }
+    area.innerHTML = '<div class="inline-msg">Profiling…</div>';
+    fetch(API_BASE + '/datasets/' + encodeURIComponent(table) + '/profile', { headers: authHeaders() })
+      .then(function(res){
+        if (res.status === 401){ logout(); throw 'unauthorized'; }
+        return res.json().catch(function(){ return null; }).then(function(d){
+          if (!res.ok) throw (d && d.detail) || 'Profile failed.';
+          return d;
+        });
+      })
+      .then(function(p){
+        var dup = p.duplicate_rows == null ? 'unknown' : p.duplicate_rows.toLocaleString();
+        area.innerHTML = '<div class="result-meta">' + p.rows.toLocaleString() + ' rows · ' + p.columns + ' columns · ' +
+          p.complete_cells_pct + '% of cells filled · duplicate rows: ' + dup + '</div>' +
+          resultTableHtml(['column', 'type', 'missing', 'missing_pct', 'unique', 'min', 'max', 'mean', 'outliers', 'top_value'],
+                          p.column_profiles, p.column_profiles.length, false);
+      })
+      .catch(function(err){
+        if (err === 'unauthorized') return;
+        area.innerHTML = '<div class="inline-msg error">' + escapeHtml(typeof err === 'string' ? err : 'Profile failed.') + '</div>';
+      });
+  });
 
   /* ============================================================
      SETTINGS
@@ -1741,13 +1890,9 @@ code{ font-family: var(--font-mono); font-size:.9em; padding: 1px 5px; border-ra
   /* ============================================================
      SQL EXPLORER — POST /sql/query
   ============================================================ */
-  document.getElementById('sqlRunBtn').addEventListener('click', function(){
-    var area = document.getElementById('sqlResultArea');
-    var table = document.getElementById('sqlTableSelect').value;
-    if (!table){ area.innerHTML = '<div class="inline-msg error">Pick a dataset first.</div>'; return; }
-
+  function sqlBody(table){
     var groupByRaw = document.getElementById('sqlGroupByInput').value.trim();
-    var body = {
+    return {
       table_name: table,
       query: document.getElementById('sqlQueryInput').value.trim() || null,
       group_by: groupByRaw ? groupByRaw.split(',').map(function(s){ return s.trim(); }).filter(Boolean) : null,
@@ -1755,6 +1900,40 @@ code{ font-family: var(--font-mono); font-size:.9em; padding: 1px 5px; border-ra
       agg_func: document.getElementById('sqlAggFuncInput').value || null,
       limit: 200
     };
+  }
+
+  function saveFile(blob, filename){
+    var url = URL.createObjectURL(blob), a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 1000);
+  }
+
+  document.getElementById('sqlExportBtn').addEventListener('click', function(){
+    var area = document.getElementById('sqlResultArea');
+    var table = document.getElementById('sqlTableSelect').value;
+    if (!table){ area.innerHTML = '<div class="inline-msg error">Pick a dataset first.</div>'; return; }
+    fetch(API_BASE + '/sql/export', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
+      body: JSON.stringify(sqlBody(table))
+    }).then(function(res){
+      if (res.status === 401){ logout(); throw 'unauthorized'; }
+      if (!res.ok) return res.json().catch(function(){ return null; }).then(function(d){ throw (d && d.detail) || 'Export failed.'; });
+      return res.blob();
+    }).then(function(blob){ saveFile(blob, 'export.csv'); })
+    .catch(function(err){
+      if (err === 'unauthorized') return;
+      area.innerHTML = '<div class="inline-msg error">' + escapeHtml(typeof err === 'string' ? err : 'Export failed.') + '</div>';
+    });
+  });
+
+  document.getElementById('sqlRunBtn').addEventListener('click', function(){
+    var area = document.getElementById('sqlResultArea');
+    var table = document.getElementById('sqlTableSelect').value;
+    if (!table){ area.innerHTML = '<div class="inline-msg error">Pick a dataset first.</div>'; return; }
+
+    var body = sqlBody(table);
 
     area.innerHTML = '<div class="inline-msg">Running query…</div>';
     postJson('/sql/query', body)
@@ -1791,8 +1970,17 @@ code{ font-family: var(--font-mono); font-size:.9em; padding: 1px 5px; border-ra
       : '';
 
     area.innerHTML = numericWarning + '<div class="inline-msg">Searching…</div>';
-    postJson('/search/query', { table_name: table, query: q, top_k: 10 })
-      .then(function(data){ area.innerHTML = numericWarning + resultTableHtml(data.columns, data.rows, data.rows.length, false); })
+    var everywhere = table === '__every__';
+    (everywhere ? postJson('/search/all', { query: q, top_k: 5 })
+                : postJson('/search/query', { table_name: table, query: q, top_k: 10 }))
+      .then(function(data){
+        if (!everywhere){ area.innerHTML = numericWarning + resultTableHtml(data.columns, data.rows, data.rows.length, false); return; }
+        area.innerHTML = numericWarning + (data.groups.length ? data.groups.map(function(g){
+          return '<h4 style="margin:16px 0 4px;">' + escapeHtml(g.original_name) +
+            ' <span class="tmuted">· best match ' + g.best_score.toFixed(2) + '</span></h4>' +
+            resultTableHtml(g.columns, g.rows, g.rows.length, false);
+        }).join('') : '<div class="inline-msg">No text-searchable datasets yet.</div>');
+      })
       .catch(function(err){
         if (err === 'unauthorized') return;
         area.innerHTML = numericWarning + '<div class="inline-msg error">' + escapeHtml(typeof err === 'string' ? err : 'Search failed.') + '</div>';
@@ -1818,8 +2006,16 @@ code{ font-family: var(--font-mono); font-size:.9em; padding: 1px 5px; border-ra
           : '';
         area.innerHTML = warningHtml +
           '<div class="report-item"><div class="rq">' + escapeHtml(question) + '</div>' +
-          '<div class="rs">' + escapeHtml(data.summary) + '</div></div>' +
+          '<div class="rs">' + escapeHtml(data.summary) + '</div>' +
+          '<div class="rmeta">Dataset: ' + escapeHtml(data.original_name || data.table_name) + '</div></div>' +
+          '<div class="panel-actions"><button class="btn btn-outline btn-sm" id="reportDownloadBtn">Download report (.txt)</button></div>' +
           resultTableHtml(data.columns, data.rows, data.rows.length, false);
+        document.getElementById('reportDownloadBtn').addEventListener('click', function(){
+          saveFile(new Blob([
+            'Question: ' + question + '\nDataset: ' + (data.original_name || data.table_name) +
+            '\nGenerated: ' + new Date().toLocaleString() + '\n\n' + data.summary + '\n'
+          ], { type: 'text/plain' }), 'report.txt');
+        });
         loadReportHistory();
       })
       .catch(function(err){

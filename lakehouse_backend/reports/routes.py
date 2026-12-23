@@ -9,9 +9,12 @@ from auth.models import User
 from medallion.gold import (COMBINED_TABLE_SENTINEL, combined_text_column, find_combinable_datasets,
                            resolve_dataset, vector_index_key)
 from pipeline import registry
+from pipeline.routing import pick_dataset
 from sql import query_engine
 
 router = APIRouter(prefix="/reports", tags=["reports"])
+
+AUTO_TABLE = "__auto__"  # "let the app choose the dataset"
 
 
 class ReportRequest(BaseModel):
@@ -26,6 +29,14 @@ def list_reports(current_user: User = Depends(get_current_user)):
 
 @router.post("/generate")
 def generate_report(req: ReportRequest, current_user: User = Depends(get_current_user)):
+    if req.table_name == AUTO_TABLE:
+        picked = pick_dataset(req.question, registry.list_datasets(uploaded_by=current_user.username))
+        if not picked:
+            raise HTTPException(
+                status_code=422,
+                detail="Couldn't tell which dataset this question is about - pick one from the list.")
+        req.table_name = picked["table_name"]
+
     if req.table_name == COMBINED_TABLE_SENTINEL:
         if not find_combinable_datasets(current_user.username):
             raise HTTPException(
@@ -67,6 +78,7 @@ def generate_report(req: ReportRequest, current_user: User = Depends(get_current
     return {
         "id": saved["id"],
         "table_name": req.table_name,
+        "original_name": original_name,
         "question": req.question,
         "plan": result["plan"],
         "summary": result["summary"],

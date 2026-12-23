@@ -79,7 +79,10 @@ def semantic_query(df: pd.DataFrame, query_text: str, top_k: int = config.DEFAUL
         raise RuntimeError(f"Result has no '{config.JOIN_KEY}' column to join search hits onto "
                            f"(it was probably aggregated first).")
     is_subset = full_row_count is not None and len(df) < full_row_count
-    pool = top_k if not is_subset else max(top_k * 50, 500)
+    # A flat index scores every row anyway, so for a filtered table rank them
+    # ALL (semantic_search caps this at the index size) -- a fixed pool of 500
+    # could miss every row that passed a rare filter.
+    pool = top_k if not is_subset else full_row_count
     ranked = semantic_search(query_text, top_k=pool, table_name=table_name)
     merged = ranked.merge(df, on=config.JOIN_KEY, how="inner")
     return merged.head(top_k).reset_index(drop=True)
